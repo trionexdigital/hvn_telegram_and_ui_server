@@ -2,9 +2,9 @@ import type { Query } from '../../storage/records';
 import { initializePostpaidBilling } from '../../shared/utils/postpaidBilling';
 import { User } from '../../shared/types/data';
 import { db } from '../../storage/records';
+import { existingStockMobiles, lockStockMobileWrites } from '../../storage/stock-mobiles';
 import { Timestamp, FieldValue } from '../../storage/values';
 import { NumberRecord, NewNumberData } from '../../shared/types/data';
-import { numberRecordSchema } from '../../shared/utils/validation';
 import { calculateDigitalRoot, matchesExactPlacement } from '../../shared/utils/utils';
 import { logger } from '../../core/logger/logger';
 
@@ -28,99 +28,82 @@ export const addInventoryNumbers = async (
 ): Promise<{ successCount: number; duplicateCount: number; duplicates: string[]; errors: string[] }> => {
     if (validNumbers.length === 0) return { successCount: 0, duplicateCount: 0, duplicates: [], errors: [] };
 
-    const results = {
-        successCount: 0,
-        duplicateCount: 0,
-        duplicates: [] as string[],
-        errors: [] as string[]
-    };
-
     try {
-        const numbersCollection = db.collection('numbers');
-
-        // Get starting srNo
-        const lastNumber = await numbersCollection.orderBy('srNo', 'desc').limit(1).get();
-        let currentSrNo = lastNumber.empty ? 1 : lastNumber.docs[0].data().srNo + 1;
-
-        const batch = db.batch();
-        const now = Timestamp.now();
-
-        const processedMobiles = new Set<string>();
-
-        for (const mobile of validNumbers) {
-            // Check for duplicates in current batch
-            if (processedMobiles.has(mobile)) {
-                results.duplicateCount++;
-                results.duplicates.push(mobile);
-                continue;
-            }
-
-            // Check for duplicates in database (across all collections)
-            const existence = await getNumberDetails(mobile);
-            if (existence.found) {
-                results.duplicateCount++;
-                results.duplicates.push(mobile);
-                continue;
-            }
-
-            processedMobiles.add(mobile);
-
-            const newDocRef = numbersCollection.doc();
-
-            // Construct Lifecycle Event
-            const historyEvent = {
-                id: Math.random().toString(36).substring(2, 11),
-                action: 'Created',
-                description: `Number added to inventory by ${creatorName} (BOT).`,
-                timestamp: now,
-                performedBy: creatorName
+        return await db.runTransaction(async tx => {
+            await lockStockMobileWrites(tx);
+            const existing = await existingStockMobiles(tx, [...new Set(validNumbers)], undefined, true);
+            const results = {
+                successCount: 0,
+                duplicateCount: 0,
+                duplicates: [] as string[],
+                errors: [] as string[]
             };
+            const numbersCollection = db.collection('numbers');
 
-            const newNumber: any = {
-                ...data,
-                id: newDocRef.id,
-                mobile,
-                srNo: currentSrNo++,
-                sum: calculateDigitalRoot(mobile),
-                rtpDate: data.status === 'Non-RTP' && data.rtpDate ? Timestamp.fromDate(data.rtpDate) : null,
-                safeCustodyDate: data.numberType === 'COCP' && data.safeCustodyDate ? Timestamp.fromDate(data.safeCustodyDate) : null,
-                unsafeCustodyDate: data.numberType === 'COCP' && data.unsafeCustodyDate ? Timestamp.fromDate(data.unsafeCustodyDate) : null,
-                billDate: data.numberType === 'Postpaid' && data.billDate ? Timestamp.fromDate(data.billDate) : null,
-                assignedTo: data.assignedTo || 'Unassigned',
-                name: data.assignedTo || 'Unassigned',
-                checkInDate: null,
-                createdBy: createdByUid,
-                purchaseDate: Timestamp.fromDate(data.purchaseDate),
-                history: [historyEvent]
-            };
+            // Get starting srNo
+            const lastNumber = await numbersCollection.orderBy('srNo', 'desc').limit(1).get(tx.connection, false);
+            let currentSrNo = lastNumber.empty ? 1 : lastNumber.docs[0].data().srNo + 1;
 
-            // Cleanup based on type (consistent with UI logic)
-            if (data.ownershipType !== 'Partnership') {
-                newNumber.partnerName = '';
+            const now = tx.now;
+
+            for (const mobile of validNumbers) {
+                if (existing.has(mobile)) {
+                    results.duplicateCount++;
+                    results.duplicates.push(mobile);
+                    continue;
+                }
+
+                existing.add(mobile);
+
+                const newDocRef = numbersCollection.doc();
+
+                // Construct Lifecycle Event
+                const historyEvent = {
+                    id: Math.random().toString(36).substring(2, 11),
+                    action: 'Created',
+                    description: `Number added to inventory by ${creatorName} (BOT).`,
+                    timestamp: now,
+                    performedBy: creatorName
+                };
+
+                const newNumber: any = {
+                    ...data,
+                    id: newDocRef.id,
+                    mobile,
+                    srNo: currentSrNo++,
+                    sum: calculateDigitalRoot(mobile),
+                    rtpDate: data.status === 'Non-RTP' && data.rtpDate ? Timestamp.fromDate(data.rtpDate) : null,
+                    safeCustodyDate: data.numberType === 'COCP' && data.safeCustodyDate ? Timestamp.fromDate(data.safeCustodyDate) : null,
+                    unsafeCustodyDate: data.numberType === 'COCP' && data.unsafeCustodyDate ? Timestamp.fromDate(data.unsafeCustodyDate) : null,
+                    billDate: data.numberType === 'Postpaid' && data.billDate ? Timestamp.fromDate(data.billDate) : null,
+                    assignedTo: data.assignedTo || 'Unassigned',
+                    name: data.assignedTo || 'Unassigned',
+                    checkInDate: null,
+                    createdBy: createdByUid,
+                    purchaseDate: Timestamp.fromDate(data.purchaseDate),
+                    history: [historyEvent]
+                };
+
+                // Cleanup based on type (consistent with UI logic)
+                if (data.ownershipType !== 'Partnership') {
+                    newNumber.partnerName = '';
+                }
+                if (data.numberType !== 'COCP') {
+                    delete newNumber.accountName;
+                    delete newNumber.safeCustodyDate;
+                    delete newNumber.unsafeCustodyDate;
+                }
+                if (data.numberType !== 'Postpaid') {
+                    delete newNumber.billDate;
+                    delete newNumber.pdBill;
+                }
+
+                tx.set(newDocRef, newNumber);
+                results.successCount++;
             }
-            if (data.numberType !== 'COCP') {
-                delete newNumber.accountName;
-                delete newNumber.safeCustodyDate;
-                delete newNumber.unsafeCustodyDate;
-            }
-            if (data.numberType !== 'Postpaid') {
-                delete newNumber.billDate;
-                delete newNumber.pdBill;
-            }
 
-            // Simple validation check before batch
-            // Note: numberRecordSchema might fail on srNo or id if not handled correctly
-            // but we are constructing it here.
-
-            batch.set(newDocRef, newNumber);
-            results.successCount++;
-        }
-
-        if (results.successCount > 0) {
-            await batch.commit();
-        }
-
-        return results;
+            return results;
+        });
     } catch (error: any) {
         logger.error('Error in addInventoryNumbers: ' + error.message);
         throw error;

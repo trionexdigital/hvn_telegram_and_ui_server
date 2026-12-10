@@ -31,6 +31,7 @@ const { addUser } = require('../dist/features/users/userService');
 const { sellWebInventory } = require('../dist/features/sales/webSales');
 const { logActivity, withActivity } = require('../dist/features/activities/activityService');
 const { changePostpaidPayment } = require('../dist/features/postpaid/billingService');
+const { addInventoryNumbers } = require('../dist/features/inventory/inventoryService');
 
 test('numbered MySQL migrations, offline import, sessions, shared writes and billing', async t => {
   const bootstrap = await mysql.createConnection({ host, port: Number(port), database, user, password, multipleStatements: true });
@@ -129,6 +130,52 @@ test('numbered MySQL migrations, offline import, sessions, shared writes and bil
   assert.equal((await call('/api/hvn/write', edit, employeeCookie)).status, 204);
   assert.equal((await call('/api/hvn/write', edit, employeeCookie)).status, 204);
   assert.equal((await db.collection('activities').doc('web-audit').get()).data().employeeName, 'Employee');
+
+  const createStock = (id, mobile, actor = 'old-admin') => ({
+    resource: 'numbers', id, mode: 'set',
+    data: { mobile, srNo: 10, numberType: 'Prepaid', status: 'RTP', ownershipType: 'Individual',
+      createdBy: actor, assignedTo: actor === employee.uid ? 'Employee' : 'Administrator' },
+  });
+  const write = (ops, cookie = admin, operationId = randomUUID()) =>
+    call('/api/hvn/write', { operationId, reads: [], ops }, cookie);
+  const countStock = async mobile => (await db.collection('numbers').where('mobile', '==', mobile).get()).size;
+  const clean = createStock('csv-fresh', '0000000001', employee.uid);
+  const duplicate = createStock('csv-duplicate', '8888888888', employee.uid);
+  const mixed = await write([clean, duplicate], employeeCookie);
+  assert.equal(mixed.status, 409);
+  assert.deepEqual((await mixed.json()).duplicateMobiles, ['8888888888']);
+  assert.equal(await countStock('0000000001'), 0, 'A duplicate rolls back its entire batch');
+  const retryId = randomUUID();
+  assert.equal((await write([clean], employeeCookie, retryId)).status, 204);
+  assert.equal((await write([clean], employeeCookie, retryId)).status, 204);
+  assert.equal(await countStock('0000000001'), 1);
+  const batchDuplicate = await write([createStock('csv-a', '0000000002'), createStock('csv-b', '0000000002')]);
+  assert.equal(batchDuplicate.status, 409);
+  assert.deepEqual((await batchDuplicate.json()).duplicateMobiles, ['0000000002']);
+  assert.equal(await countStock('0000000002'), 0);
+
+  const concurrent = await Promise.all([
+    write([createStock('csv-admin', '0000000003')]),
+    write([createStock('csv-employee', '0000000003', employee.uid)], employeeCookie),
+  ]);
+  assert.deepEqual(concurrent.map(response => response.status).sort(), [204, 409]);
+  assert.equal(await countStock('0000000003'), 1);
+  const [webCreation, botCreation] = await Promise.all([
+    write([createStock('web-bot-race', '0000000004')]),
+    addInventoryNumbers({ ...clean.data, purchaseDate: new Date() }, ['0000000004'], employee.uid, 'Employee'),
+  ]);
+  assert.equal((webCreation.status === 204 ? 1 : 0) + botCreation.successCount, 1);
+  assert.equal(await countStock('0000000004'), 1);
+
+  const booking = { resource: 'prebookings', id: 'booking', mode: 'set',
+    data: { mobile: clean.data.mobile, originalNumberData: clean.data, createdBy: employee.uid } };
+  assert.equal((await write([booking, { resource: 'numbers', id: clean.id, mode: 'delete' }], employeeCookie)).status, 204);
+  assert.equal(await countStock(clean.data.mobile), 0);
+  const bookedDuplicate = await write([createStock('csv-booked', clean.data.mobile)], admin);
+  assert.equal(bookedDuplicate.status, 409);
+  assert.deepEqual((await bookedDuplicate.json()).duplicateMobiles, [clean.data.mobile]);
+  assert.equal((await write([clean, { resource: 'prebookings', id: booking.id, mode: 'delete' }], employeeCookie)).status, 204);
+  assert.equal(await countStock(clean.data.mobile), 1);
 
   const location = db.collection('numbers').doc('one');
   const activity = { action: 'Legacy Telegram update', employeeName: 'Employee', createdBy: employee.uid,

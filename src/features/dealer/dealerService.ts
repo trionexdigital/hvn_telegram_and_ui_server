@@ -1,4 +1,5 @@
 import { db } from '../../storage/records';
+import { existingStockMobiles, lockStockMobileWrites } from '../../storage/stock-mobiles';
 import { Timestamp, FieldValue } from '../../storage/values';
 import { DealerPurchaseRecord, NewDealerPurchaseData, DealerRecord, NewDealerData, DealerSaleRecord, DealerDeleteRecord } from '../../shared/types/data';
 import { logger } from '../../core/logger/logger';
@@ -20,31 +21,33 @@ export async function getDealerPurchases(employeeUid?: string) {
 
 export async function addDealerPurchaseStep(data: NewDealerPurchaseData, creatorUid: string) {
     try {
-        const ref = db.collection('dealerPurchases');
-        
-        // Get next srNo
-        const snapshot = await ref.orderBy('srNo', 'desc').limit(1).get();
-        const srNo = snapshot.empty ? 1 : snapshot.docs[0].data().srNo + 1;
+        return await db.runTransaction(async tx => {
+            await lockStockMobileWrites(tx);
+            const existing = await existingStockMobiles(tx, [data.mobile]);
+            if (existing.has(data.mobile)) throw new Error(`Mobile number ${data.mobile} already exists in the system.`);
 
-        const now = Timestamp.now();
-        const historyEvent = {
-            id: Math.random().toString(36).substring(2, 11),
-            action: 'Dealer Purchase Created',
-            description: `Dealer purchase record created for ${data.mobile} from dealer ${data.dealerName} (${data.stockType}) via BOT.`,
-            timestamp: now,
-            performedBy: creatorUid 
-        };
+            const collection = db.collection('dealerPurchases');
+            const snapshot = await tx.get(collection.orderBy('srNo', 'desc').limit(1));
+            const srNo = snapshot.empty ? 1 : snapshot.docs[0].data().srNo + 1;
+            const historyEvent = {
+                id: Math.random().toString(36).substring(2, 11),
+                action: 'Dealer Purchase Created',
+                description: `Dealer purchase record created for ${data.mobile} from dealer ${data.dealerName} (${data.stockType}) via BOT.`,
+                timestamp: tx.now,
+                performedBy: creatorUid
+            };
 
-        const newPurchase: Omit<DealerPurchaseRecord, 'id'> = {
-            ...data,
-            srNo,
-            sum: calculateDigitalRoot(data.mobile),
-            createdBy: creatorUid,
-            history: [historyEvent]
-        };
+            const newPurchase: Omit<DealerPurchaseRecord, 'id'> = {
+                ...data,
+                srNo,
+                sum: calculateDigitalRoot(data.mobile),
+                createdBy: creatorUid,
+                history: [historyEvent]
+            };
 
-        await ref.add(newPurchase);
-        return true;
+            tx.set(collection.doc(), newPurchase);
+            return true;
+        });
     } catch (error: any) {
         logger.error(`Error in addDealerPurchaseStep: ${error.message}`);
         throw error;

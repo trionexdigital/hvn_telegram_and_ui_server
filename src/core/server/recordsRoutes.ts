@@ -9,6 +9,7 @@ import type { RevisionMap } from '../../storage/records';
 import { isResource, Resource } from '../../storage/resources';
 import { decode, editRecord, encode } from '../../storage/values';
 import { canRead, canWrite, readFilter } from '../../storage/web-policy';
+import { existingStockMobiles, lockStockMobileWrites, stockMobileResources } from '../../storage/stock-mobiles';
 import type { User } from '../../shared/types/data';
 import { sellWebInventory } from '../../features/sales/webSales';
 
@@ -31,6 +32,11 @@ const saleInput = z.object({
 }).strict();
 
 class AccessDenied extends Error {}
+class DuplicateMobileConflict extends StorageConflict {
+    constructor(readonly mobiles: string[]) {
+        super('Mobile number already exists in the system.');
+    }
+}
 
 function visibleData(actor: User, snapshot: DocumentSnapshot) {
     if (!snapshot.exists || !canRead(actor, snapshot.ref.resource, snapshot.data())) return null;
@@ -47,6 +53,9 @@ export async function writeWebRecords(actor: User, body: WriteInput) {
     return db.runTransaction(async tx => {
         const current = activeUser((await tx.get(db.collection('users').doc(actor.uid))).data(), actor.uid);
         if (!current) throw new AccessDenied('Sign in to continue.');
+        if (body.ops.some(item => stockMobileResources.has(item.resource) && typeof item.data?.mobile === 'string')) {
+            await lockStockMobileWrites(tx);
+        }
         const [receipt] = await tx.connection.execute<RowDataPacket[]>(
             'SELECT fingerprint FROM hvn_operations WHERE actor_id = ? AND operation_id = ? FOR UPDATE', [actor.uid, body.operationId]);
         if (receipt.length) {
@@ -75,6 +84,16 @@ export async function writeWebRecords(actor: User, body: WriteInput) {
             if (!canWrite(current, item.resource, item.id, before.data(), after)) throw new AccessDenied('You do not have permission for this change.');
             return { before, after, mode: item.mode };
         });
+        const mobileChanges = changes.filter(({ before, after }) =>
+            stockMobileResources.has(before.ref.resource) && before.data()?.mobile !== after?.mobile);
+        const replaced = new Set(mobileChanges.filter(({ before }) => before.exists).map(({ before }) => refKey(before.ref)));
+        const mobiles = mobileChanges.flatMap(({ after }) => typeof after?.mobile === 'string' ? [after.mobile] : []);
+        const uniqueMobiles = new Set(mobiles);
+        const conflicts = await existingStockMobiles(tx, [...uniqueMobiles], replaced);
+        for (const mobile of mobiles) {
+            if (!uniqueMobiles.delete(mobile)) conflicts.add(mobile);
+        }
+        if (conflicts.size) throw new DuplicateMobileConflict([...conflicts]);
         for (const { before, after, mode } of changes) await tx.apply({ ref: before.ref, mode }, before, after);
         await tx.connection.execute('INSERT INTO hvn_operations (actor_id, operation_id, fingerprint) VALUES (?, ?, ?)',
             [actor.uid, body.operationId, hash]);
@@ -126,6 +145,9 @@ export function recordsRouter() {
             return res.status(204).end();
         } catch (error) {
             if (error instanceof AccessDenied) return res.status(403).json({ error: error.message });
+            if (error instanceof DuplicateMobileConflict) {
+                return res.status(409).json({ error: error.message, duplicateMobiles: error.mobiles });
+            }
             if (error instanceof StorageConflict || (error as NodeJS.ErrnoException).code === 'ER_DUP_ENTRY') {
                 return res.status(409).json({ error: error instanceof StorageConflict ? error.message : 'A conflicting record already exists. Refresh and try again.' });
             }
