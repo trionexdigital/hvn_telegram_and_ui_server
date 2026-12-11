@@ -1,5 +1,5 @@
 import { startMaintenance } from './core/server/maintenance';
-import { checkSchema } from './storage/mysql';
+import { waitForMySql } from './storage/mysql';
 import { checkAuthConfiguration } from './core/auth/session';
 import { initializeBot } from './core/bot/bot';
 import { startServer } from './core/server/server';
@@ -21,9 +21,15 @@ process.on('uncaughtException', (error) => {
 async function main() {
     try {
         checkAuthConfiguration();
-        await checkSchema();
+        logger.info('Checking MySQL connection and schema.');
+        await waitForMySql();
 
         await startServer();
+        const isLocalDev = process.env.NODE_ENV !== 'production' && process.env.npm_lifecycle_event === 'dev';
+        if (isLocalDev && process.env.HVN_DEV_ENABLE_BACKGROUND_JOBS !== '1') {
+            logger.info('Local web API started. Telegram polling and scheduled jobs are disabled in development.');
+            return;
+        }
         initializeBot();
 
         // Start Periodic Tasks
